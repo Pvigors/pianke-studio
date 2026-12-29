@@ -22,8 +22,11 @@ on:
         type: string
         required: true
 
+# Draft release attachments are restricted to collaborators with push access.
+# The owner-only job makes GET requests only. The token is assigned exclusively
+# to the fetch step. No checkout, third-party actions or repository writes.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   desktop:
@@ -61,7 +64,7 @@ jobs:
     steps:
       - name: Download release asset by ID and verify SHA-256
         env:
-          READ_TOKEN: ${{ github.token }}
+          DRAFT_TOKEN: ${{ github.token }}
           ASSET_ID: ${{ inputs[matrix.id_input] }}
         run: |
           import hashlib, http.client, os, pathlib, re, ssl
@@ -72,9 +75,9 @@ jobs:
           if not re.fullmatch("[1-9][0-9]{0,19}", asset) or not re.fullmatch("[0-9a-f]{64}", digest):
               raise SystemExit("Expected a numeric asset ID and a 64-digit hexadecimal SHA-256.")
           output = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("pianke." + os.environ["PACKAGE_EXT"])
-          token = os.environ.pop("READ_TOKEN")
+          token = os.environ.pop("DRAFT_TOKEN")
           if not token:
-              raise SystemExit("Missing the read-only workflow token.")
+              raise SystemExit("Missing the draft attachment token.")
           url = "https://api.github.com/repos/Pvigors/pianke-studio/releases/assets/" + asset
           sha = hashlib.sha256()
           size = 0
