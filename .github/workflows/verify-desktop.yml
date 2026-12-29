@@ -1,4 +1,4 @@
-name: Verify Pianke desktop 1.0.0
+name: Verify Pianke desktop 1.1.0
 
 # The repository owner supplies both draft asset IDs and the SHA-256 values
 # from the trusted local build. Never resolve "latest" or check out code.
@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             target: darwin
             arch: arm64
             suffix: dmg
@@ -176,15 +176,15 @@ jobs:
                       raise SystemExit(f"Missing or invalid smoke report. Process exit code {proc.returncode}.")
                   report = json.loads(result.read_text(encoding="utf-8"))
                   message = report.get("report") if isinstance(report,dict) else None
-                  if not isinstance(message,str) or not message.strip():
+                  if not isinstance(message,str) or not message.strip() or "Skill" not in message or "1080p" not in message:
                       raise SystemExit(f"Missing report details. Process exit code {proc.returncode}.")
                   print("report " + json.dumps(message, ensure_ascii=False).replace("##[", "##\\u005b"))
                   if proc.returncode != 0:
                       raise SystemExit(f"Self-test exited with code {proc.returncode}.")
-                  if (report.get("ok") is not True or report.get("version") != "1.0.0" or
+                  if (report.get("ok") is not True or report.get("version") != "1.1.0" or
                           report.get("os") != os_name or report.get("arch") != arch):
                       raise SystemExit("Self-test failed or the package does not match the expected version and platform.")
-                  print(f"Verified Pianke 1.0.0 {os_name} {arch}")
+                  print(f"Verified Pianke 1.1.0 {os_name} {arch}")
               finally:
                   if mounted:
                       subprocess.run(["/usr/bin/hdiutil","detach",str(install),"-quiet"], env=clean, check=True, timeout=20)
