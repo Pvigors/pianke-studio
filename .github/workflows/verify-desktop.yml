@@ -1,0 +1,187 @@
+name: Verify Pianke desktop 1.0.0
+
+# The repository owner supplies both draft asset IDs and the SHA-256 values
+# from the trusted local build. Never resolve "latest" or check out code.
+on:
+  workflow_dispatch:
+    inputs:
+      mac_id:
+        description: macOS DMG release asset ID
+        type: string
+        required: true
+      mac_sha:
+        description: macOS DMG SHA-256
+        type: string
+        required: true
+      win_id:
+        description: Windows ZIP release asset ID
+        type: string
+        required: true
+      win_sha:
+        description: Windows ZIP SHA-256
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: >-
+      github.repository == 'Pvigors/pianke-studio' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.actor == 'Pvigors' && github.triggering_actor == 'Pvigors'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin
+            arch: arm64
+            suffix: dmg
+            id_input: mac_id
+            sha_input: mac_sha
+          - runner: windows-2025
+            target: win32
+            arch: x64
+            suffix: zip
+            id_input: win_id
+            sha_input: win_sha
+    name: Smoke ${{ matrix.target }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: python -I -X utf8 {0}
+    env:
+      PACKAGE_EXT: ${{ matrix.suffix }}
+      EXPECTED_SHA: ${{ inputs[matrix.sha_input] }}
+      TARGET_OS: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Download release asset by ID and verify SHA-256
+        env:
+          READ_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs[matrix.id_input] }}
+        run: |
+          import hashlib, http.client, os, pathlib, re, ssl
+          from urllib.parse import urlsplit
+
+          asset = os.environ["ASSET_ID"]
+          digest = os.environ["EXPECTED_SHA"].lower()
+          if not re.fullmatch("[1-9][0-9]{0,19}", asset) or not re.fullmatch("[0-9a-f]{64}", digest):
+              raise SystemExit("Expected a numeric asset ID and a 64-digit hexadecimal SHA-256.")
+          output = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("pianke." + os.environ["PACKAGE_EXT"])
+          token = os.environ.pop("READ_TOKEN")
+          if not token:
+              raise SystemExit("Missing the read-only workflow token.")
+          url = "https://api.github.com/repos/Pvigors/pianke-studio/releases/assets/" + asset
+          sha = hashlib.sha256()
+          size = 0
+          # Never let an exception containing a signed Location header escape.
+          try:
+              for hop in range(4):
+                  u = urlsplit(url)
+                  if u.scheme != "https" or u.username or u.password or u.port not in (None, 443):
+                      raise SystemExit("Unexpected release asset redirect.")
+                  headers = {"User-Agent": "pianke-desktop-smoke", "Accept": "application/octet-stream"}
+                  if not hop:
+                      headers["Authorization"] = "Bearer " + token
+                      headers["X-GitHub-Api-Version"] = "2022-11-28"
+                  elif not (u.hostname.endswith(".githubusercontent.com") or
+                            u.hostname == "github-production-release-asset-2e65be.s3.amazonaws.com"):
+                      raise SystemExit("Unrecognized release asset host.")
+                  conn = http.client.HTTPSConnection(u.hostname, timeout=30, context=ssl.create_default_context())
+                  try:
+                      conn.request("GET", u.path + ("?" + u.query if u.query else ""), headers=headers)
+                      response = conn.getresponse()
+                      if response.status in (301, 302, 303, 307, 308):
+                          url = response.getheader("Location", "")
+                          continue
+                      if response.status != 200:
+                          raise SystemExit(f"Release asset HTTP {response.status}. Check ID and draft visibility.")
+                      with output.open("xb") as file:
+                          while chunk := response.read(1024 * 1024):
+                              size += len(chunk)
+                              if size > 1024**3:
+                                  raise SystemExit("Release asset exceeds 1 GiB.")
+                              sha.update(chunk)
+                              file.write(chunk)
+                      break
+                  finally:
+                      conn.close()
+              else:
+                  raise SystemExit("Too many release asset redirects.")
+          except Exception:
+              raise SystemExit("Release asset transfer failed. Network details suppressed.") from None
+          if not size or sha.hexdigest() != digest:
+              raise SystemExit("Release asset SHA-256 mismatch.")
+          print(f"Verified {size} bytes, SHA-256 {digest}")
+
+      - name: Run the packaged self-test and validate its report
+        run: |
+          import hashlib, json, os, pathlib, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+
+          sys.stdout.reconfigure(encoding="utf-8")
+          os_name, arch = os.environ["TARGET_OS"], os.environ["TARGET_ARCH"]
+          if sys.platform != os_name:
+              raise SystemExit("Incorrect runner operating system.")
+          base = Path(os.environ["RUNNER_TEMP"]).resolve()
+          package = base / ("pianke." + os.environ["PACKAGE_EXT"])
+          with package.open("rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != os.environ["EXPECTED_SHA"].lower():
+                  raise SystemExit("Package changed after verification.")
+          # Give the desktop process only the OS variables it needs. Omit all
+          # Actions credentials, workflow command files and runner metadata.
+          keep = set(("PATH HOME USER LOGNAME SHELL LANG LC_ALL TMPDIR TMP TEMP SYSTEMROOT WINDIR "
+                      "USERPROFILE USERNAME APPDATA LOCALAPPDATA PROGRAMDATA COMSPEC HOMEDRIVE HOMEPATH "
+                      "PATHEXT PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS PROGRAMFILES PROGRAMFILES(X86) "
+                      "PROGRAMW6432 COMMONPROGRAMFILES PUBLIC __CF_USER_TEXT_ENCODING").split())
+          clean = {k:v for k,v in os.environ.items() if k.upper() in keep}
+          with tempfile.TemporaryDirectory(prefix="pianke-smoke-", dir=base) as work:
+              root = Path(work)
+              install = root / "distribution"
+              install.mkdir()
+              result = root / "pianke-smoke.json"
+              clean.update(STUDIO_QA="1", STUDIO_RESULT=str(result))
+              mounted = False
+              try:
+                  if os_name == "darwin":
+                      subprocess.run(["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-quiet",
+                                      "-mountpoint",str(install),str(package)], env=clean, check=True, timeout=45)
+                      mounted = True
+                      exe = install / "片刻导演工作室.app/Contents/MacOS/片刻导演工作室"
+                  else:
+                      with zipfile.ZipFile(package) as archive:
+                          for item in archive.infolist():
+                              name = pathlib.PureWindowsPath(item.filename)
+                              if name.anchor or ".." in name.parts or ":" in item.filename:
+                                  raise SystemExit("Unexpected ZIP member path.")
+                          archive.extractall(install)
+                      matches = list(install.rglob("program/ReviewStudio.exe"))
+                      if len(matches) != 1:
+                          raise SystemExit("Expected exactly one program/ReviewStudio.exe.")
+                      exe = matches[0]
+                  if not exe.is_file() or not exe.resolve().is_relative_to(install.resolve()):
+                      raise SystemExit("Invalid application executable.")
+                  if not result.is_absolute() or os.path.lexists(result):
+                      raise SystemExit("The smoke report path must be fresh.")
+                  proc = subprocess.run([str(exe), "--review-selftest"], env=clean, cwd=root, timeout=195,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if result.is_symlink() or not result.is_file() or result.stat().st_size > 65536:
+                      raise SystemExit(f"Missing or invalid smoke report. Process exit code {proc.returncode}.")
+                  report = json.loads(result.read_text(encoding="utf-8"))
+                  message = report.get("report") if isinstance(report,dict) else None
+                  if not isinstance(message,str) or not message.strip():
+                      raise SystemExit(f"Missing report details. Process exit code {proc.returncode}.")
+                  print("report " + json.dumps(message, ensure_ascii=False).replace("##[", "##\\u005b"))
+                  if proc.returncode != 0:
+                      raise SystemExit(f"Self-test exited with code {proc.returncode}.")
+                  if (report.get("ok") is not True or report.get("version") != "1.0.0" or
+                          report.get("os") != os_name or report.get("arch") != arch):
+                      raise SystemExit("Self-test failed or the package does not match the expected version and platform.")
+                  print(f"Verified Pianke 1.0.0 {os_name} {arch}")
+              finally:
+                  if mounted:
+                      subprocess.run(["/usr/bin/hdiutil","detach",str(install),"-quiet"], env=clean, check=True, timeout=20)
