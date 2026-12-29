@@ -1,4 +1,4 @@
-片刻导演工作室 1.0.0　 /　 公开体验版
+片刻导演工作室 1.1.0　 /　 公开体验版
 项目主页 https://github.com/Pvigors/pianke-studio
 版本与校验 https://github.com/Pvigors/pianke-studio/releases
 许可说明 https://github.com/Pvigors/pianke-studio/blob/main/TERMS.md
@@ -23,3 +23,9 @@
 
 第三方组件
 基于 Retake 0.4.3，使用 MIT 许可。动效参考 mg-styles-15 的风格分类。保留的许可见 studio/LICENSE 和 studio/MG-styles-15-LICENSE.txt。FFmpeg/FFprobe 为独立程序，Mac 使用 LGPL 2.1 或后续版本，Windows 使用 LGPL 3 构建。相应许可、源码与构建说明见安装包内 media 目录。其他运行组件见 Electron、Python 和各自的许可文件。第三方组件按其原许可提供。
+
+1.1 新增创作 Skill 库
+打开「折扣里的数学」，选「应用 Skill」→「数字关系」→「应用到全片」。再只给第一镜加「重点跳字」。可以撤销、保存和导出。
+从首页点「创作 Skill 库」→「导入 Skill」，使用格式示例，或选择 SKILL.md、文件夹、.pkskill 及单技能 ZIP。核对全文再分类保存。技能保存在本机「片刻导演作品/创作技能」。常见 Markdown 可用作模型指令。pianke 预设可直接在本机应用，只处理数据，不执行外部脚本。分享任务时，技能正文可能被提交给你选用的第三方模型。请勿把账号、私有路径、未授权素材粘贴到指令中。
+教程 https://github.com/Pvigors/pianke-studio/blob/main/SKILLS.md
+如使用 1.0 回退，请先用 1.1 备份工程。1.0 不支持新动效与技能记录，避免用旧版覆盖已添加 Skill 的工程。
