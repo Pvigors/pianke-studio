@@ -327,7 +327,7 @@ jobs:
             expect(fs.lstatSync(root).isDirectory()&&fs.realpathSync(root)===root);
             const profile=path.join(root,'userData');
             const status=where=>{
-              const local=path.join(profile,'Local State');
+              const local=[profile,path.join(root,'sessionData')].map(x=>path.join(x,'Local State')).find(x=>fs.existsSync(x))||path.join(profile,'Local State');
               const info={where,localState:fs.existsSync(local),osCrypt:false};
               try{info.osCrypt=!!JSON.parse(fs.readFileSync(local,'utf8'))?.os_crypt?.encrypted_key}catch{}
               fs.writeFileSync(path.join(root,'checkpoint.json'),JSON.stringify(info),{mode:0o600})
@@ -342,7 +342,9 @@ jobs:
             }
             app.commandLine.appendSwitch('disable-background-networking');
             app.commandLine.appendSwitch('disable-component-update');
-            app.whenReady().then(()=>{
+            // The product can only save keys after its first window has loaded. Run
+            // the fixture on a real event-loop turn, never exit inside the ready callback.
+            app.whenReady().then(()=>new Promise(resolve=>setImmediate(resolve))).then(()=>{
               expect(fs.realpathSync(app.getPath('userData'))===profile&&process.versions.electron==='45.8.2');
               status('ready');const {createVault}=require('../src/app/vault.cjs');
               const vault=createVault(app,safeStorage),dir=path.join(profile,'credentials-v1');
@@ -391,7 +393,7 @@ jobs:
               fs.writeFileSync(marker,JSON.stringify(expected),{mode:0o600});
               fs.writeFileSync(path.join(root,phase+'.ok'),'ok',{flag:'wx',mode:0o600});
               status('save-complete');
-              app.exit(0)
+              setImmediate(()=>app.exit(0))
             }).catch(()=>app.exit(1))
           }
           function controller(){
@@ -415,7 +417,7 @@ jobs:
                 }
                 const marker=path.join(root,'checkpoint.json');
                 const info=fs.existsSync(marker)?JSON.parse(fs.readFileSync(marker,'utf8')):{where:'not-started'};
-                const local=path.join(root,'userData','Local State');
+                const local=['userData','sessionData'].map(x=>path.join(root,x,'Local State')).find(x=>fs.existsSync(x))||path.join(root,'userData','Local State');
                 console.log('Observed phase='+phase+' exit='+result.status+' stage='+info.where+' state_on_ready='+!!info.localState+' os_crypt='+!!info.osCrypt+' state_after_exit='+fs.existsSync(local));
                 expect(result.status===0&&fs.existsSync(path.join(root,phase+'.ok')));
                 console.log('PASS isolated system vault · '+process.platform+' · '+phase)
@@ -433,7 +435,7 @@ jobs:
             if(inside)require('electron').app.exit(1);else process.exitCode=1
           }
           ''',encoding="utf-8",newline="\n")
-              if checksum(entry) != "4efb1862f890b8f378394149af788a7bc53dd7a12e002e3fabfa444067b72ab2":
+              if checksum(entry) != "5c00294415ecac7ad22677ac3ef86a5ae6b193adffad57c0e3e56fe71835ed00":
                   raise SystemExit("Embedded fixture checksum mismatch.")
               node = shutil.which("node")
               if not node:
