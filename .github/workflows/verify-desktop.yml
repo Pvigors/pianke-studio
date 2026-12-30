@@ -1,4 +1,4 @@
-name: Verify Pianke desktop 1.1.0
+name: Verify Pianke desktop 1.2.0
 
 # The repository owner supplies both draft asset IDs and the SHA-256 values
 # from the trusted local build. Never resolve "latest" or check out code.
@@ -52,7 +52,7 @@ jobs:
             sha_input: win_sha
     name: Smoke ${{ matrix.target }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
+    timeout-minutes: 12
     defaults:
       run:
         shell: python -I -X utf8 {0}
@@ -170,21 +170,261 @@ jobs:
                       raise SystemExit("Invalid application executable.")
                   if not result.is_absolute() or os.path.lexists(result):
                       raise SystemExit("The smoke report path must be fresh.")
-                  proc = subprocess.run([str(exe), "--review-selftest"], env=clean, cwd=root, timeout=195,
+                  proc = subprocess.run([str(exe), "--review-selftest"], env=clean, cwd=root, timeout=250,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                   if result.is_symlink() or not result.is_file() or result.stat().st_size > 65536:
                       raise SystemExit(f"Missing or invalid smoke report. Process exit code {proc.returncode}.")
                   report = json.loads(result.read_text(encoding="utf-8"))
                   message = report.get("report") if isinstance(report,dict) else None
-                  if not isinstance(message,str) or not message.strip() or "Skill" not in message or "1080p" not in message:
+                  if not isinstance(message,str) or not message.strip() or "Skill" not in message or "1080p" not in message or "一句话" not in message or "引擎管理" not in message:
                       raise SystemExit(f"Missing report details. Process exit code {proc.returncode}.")
                   print("report " + json.dumps(message, ensure_ascii=False).replace("##[", "##\\u005b"))
                   if proc.returncode != 0:
                       raise SystemExit(f"Self-test exited with code {proc.returncode}.")
-                  if (report.get("ok") is not True or report.get("version") != "1.1.0" or
+                  if (report.get("ok") is not True or report.get("version") != "1.2.0" or
                           report.get("os") != os_name or report.get("arch") != arch):
                       raise SystemExit("Self-test failed or the package does not match the expected version and platform.")
-                  print(f"Verified Pianke 1.1.0 {os_name} {arch}")
+                  print(f"Verified Pianke 1.2.0 {os_name} {arch}")
               finally:
                   if mounted:
                       subprocess.run(["/usr/bin/hdiutil","detach",str(install),"-quiet"], env=clean, check=True, timeout=20)
+
+      - name: Verify packaged credential store with four native Electron launches
+        shell: python -I -X utf8 {0}
+        timeout-minutes: 7
+        run: |
+          # Only append to an authenticated desktop smoke job after the draft asset is verified.
+          # No checkout and no GitHub credentials are available to the test processes.
+          import contextlib, hashlib, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          target = os.environ["TARGET_OS"]
+          if (target != sys.platform or target not in {"darwin","win32"}
+                  or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+                  or os.environ.get("GITHUB_ACTIONS") != "true"):
+              raise SystemExit("PENDING: isolated GitHub-hosted desktop runner required.")
+          mac = target == "darwin"
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          package = temp / ("pianke.dmg" if mac else "pianke.zip")
+          def checksum(p):
+              with p.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+          if package.is_symlink() or checksum(package) != os.environ["EXPECTED_SHA"].lower():
+              raise SystemExit("Package changed after verification.")
+          allow = set(("PATH USER HOME LOGNAME SYSTEMROOT WINDIR SHELL LANG LC_ALL TMPDIR TMP TEMP "
+                       "APPDATA LOCALAPPDATA PROGRAMDATA USERPROFILE USERNAME COMSPEC HOMEDRIVE HOMEPATH "
+                       "PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 PATHEXT PUBLIC PROCESSOR_ARCHITECTURE "
+                       "NUMBER_OF_PROCESSORS __CF_USER_TEXT_ENCODING CI GITHUB_ACTIONS RUNNER_ENVIRONMENT RUNNER_TEMP").split())
+          clean = {k:v for k,v in os.environ.items() if k.upper() in allow}
+          clean["PIANKE_TEST_VAULT"] = "isolated-system-test"
+          clean["CI"] = "true"
+
+          @contextlib.contextmanager
+          def temporary_keychain(work):
+              if not mac:
+                  yield
+                  return
+              # Disposable account only. Neither open nor unlock its default login keychain.
+              def sec(*args):
+                  try:
+                      run = subprocess.run(["/usr/bin/security",*args],env=clean,stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=15,encoding="utf-8")
+                  except (OSError,subprocess.SubprocessError):
+                      raise SystemExit("PENDING: temporary keychain is unavailable.") from None
+                  if run.returncode:
+                      raise SystemExit("PENDING: the temporary macOS keychain could not be prepared or restored.")
+                  return shlex.split(run.stdout.strip())
+              previous = sec("default-keychain","-d","user")
+              search = sec("list-keychains","-d","user")
+              if len(previous) != 1 or not search:
+                  raise SystemExit("PENDING: no disposable user keychain context.")
+              name = str(work / "vault-test.keychain-db")
+              password = secrets.token_hex(32)
+              sec("create-keychain","-p",password,name)
+              try:
+                  sec("set-keychain-settings","-lut","900",name)
+                  sec("unlock-keychain","-p",password,name)
+                  sec("list-keychains","-d","user","-s",name)
+                  sec("default-keychain","-d","user","-s",name)
+                  if sec("default-keychain","-d","user") != [name]:
+                      raise SystemExit("PENDING: temporary keychain not active.")
+                  yield
+              finally:
+                  try:
+                      sec("list-keychains","-d","user","-s",*search)
+                      sec("default-keychain","-d","user","-s",previous[0])
+                  finally:
+                      sec("delete-keychain",name)
+          with tempfile.TemporaryDirectory(prefix="pk-vault-check-",dir=temp) as work:
+              work = Path(work)
+              vault = work / "src/app/vault.cjs"
+              vault.parent.mkdir(parents=True)
+              if mac:
+                  volume = work / "volume"
+                  volume.mkdir()
+                  subprocess.run(["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-quiet","-mountpoint",
+                                  str(volume),str(package)],env=clean,check=True,timeout=45)
+                  try:
+                      source = volume / "片刻导演工作室.app/Contents/Resources/app/vault.cjs"
+                      if source.is_symlink() or not source.resolve().is_relative_to(volume.resolve()):
+                          raise SystemExit("Unexpected credential module path.")
+                      vault.write_bytes(source.read_bytes())
+                  finally:
+                      subprocess.run(["/usr/bin/hdiutil","detach",str(volume),"-quiet"],env=clean,check=True,timeout=30)
+              else:
+                  with zipfile.ZipFile(package) as z:
+                      member = "PianKe/program/resources/app/vault.cjs"
+                      if z.namelist().count(member) != 1:
+                          raise SystemExit("Credential module missing or duplicated.")
+                      vault.write_bytes(z.read(member))
+              if checksum(vault) != "acd5cb0296050576db30033ac645e5a861a37faed16c23970169b553d1b244d2":
+                  raise SystemExit("Packaged credential module differs from the reviewed version.")
+              # Stock release pinned to the exact Electron archives used by this product.
+              flavor = "darwin-arm64" if mac else "win32-x64"
+              release = "https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-"+flavor+".zip"
+              expected = ("4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e" if mac else
+                          "995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3")
+              archive = work / "runtime.zip"
+              runtime = work / "runtime"
+              runtime.mkdir()
+              download = subprocess.run(["curl","--disable","--fail","--silent","--location","--max-redirs","4",
+                                         "--proto","=https","--proto-redir","=https","--max-time","100",
+                                         "--max-filesize","214748364","--output",str(archive),release],
+                                        env=clean,cwd=work,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=110)
+              if download.returncode:
+                  raise SystemExit("PENDING: unable to obtain the pinned Electron test runtime.")
+              if checksum(archive) != expected:
+                  raise SystemExit("Unexpected Electron archive checksum.")
+              if mac:
+                  subprocess.run(["/usr/bin/ditto","-x","-k",str(archive),str(runtime)],env=clean,check=True,timeout=45)
+                  exe = runtime / "Electron.app/Contents/MacOS/Electron"
+              else:
+                  with zipfile.ZipFile(archive) as z:
+                      z.extractall(runtime)
+                  exe = runtime / "electron.exe"
+              if not exe.is_file() or not exe.resolve().is_relative_to(runtime.resolve()):
+                  raise SystemExit("Test runtime missing.")
+              entry = work / "tests/vault-system.cjs"
+              entry.parent.mkdir()
+              # The following fixture is a literal copy of tests/vault-system.cjs.
+              entry.write_text(r''''use strict';
+          // Run ONLY on a fresh, disposable GitHub-hosted macOS/Windows runner.
+          // node tests/vault-system.cjs <absolute path to an unmodified Electron 45.8.2 executable>
+          // No renderer, provider API, production app ID, project, static test secret or host log access.
+          const path=require('node:path'),fs=require('node:fs'),crypto=require('node:crypto');
+          const env=process.env;
+          const phases=['save','restart','corruption','cleared'];
+          const supported=['darwin','win32'].includes(process.platform)&&env.CI==='true'&&env.GITHUB_ACTIONS==='true'&&
+            env.RUNNER_ENVIRONMENT==='github-hosted'&&env.PIANKE_TEST_VAULT==='isolated-system-test'&&
+            typeof env.RUNNER_TEMP==='string'&&path.isAbsolute(env.RUNNER_TEMP);
+          const expect=ok=>{if(!ok)throw Error('vault CI assertion failed')};
+          const digest=obj=>crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex');
+          const inside=process.type==='browser'&&!!process.versions.electron;
+          function child(){
+            const {app,safeStorage}=require('electron');
+            const phase=env.PIANKE_VAULT_PHASE,run=env.PIANKE_VAULT_RUN;
+            expect(phases.includes(phase)&&/^pk-vault-ci-[a-zA-Z0-9]{6}$/.test(run));
+            const temp=fs.realpathSync(env.RUNNER_TEMP),root=path.join(temp,run);
+            expect(fs.lstatSync(root).isDirectory()&&fs.realpathSync(root)===root);
+            const profile=path.join(root,'userData');
+            app.setName('PiankeVaultFixture-'+run);
+            for(const dir of ['appData','userData','sessionData','logs','crashDumps','temp']){
+              const p=path.join(root,dir);
+              fs.mkdirSync(p,{recursive:true,mode:0o700});
+              expect(fs.realpathSync(p)===p);
+              app.setPath(dir,p)
+            }
+            app.commandLine.appendSwitch('disable-background-networking');
+            app.commandLine.appendSwitch('disable-component-update');
+            app.whenReady().then(()=>{
+              expect(fs.realpathSync(app.getPath('userData'))===profile&&process.versions.electron==='45.8.2');
+              const {createVault}=require('../src/app/vault.cjs');
+              const vault=createVault(app,safeStorage),dir=path.join(profile,'credentials-v1');
+              if(!vault.state().available){
+                fs.writeFileSync(path.join(root,'pending'),'system encryption unavailable',{flag:'wx',mode:0o600});
+                return app.exit(2)
+              }
+              const marker=path.join(root,'expected.json');
+              const expected=fs.existsSync(marker)?JSON.parse(fs.readFileSync(marker,'utf8')):{};
+              const names=['anthropic','deepseek','ark','tts'];
+              const save=p=>{
+                const key=crypto.randomBytes(40).toString('hex');
+                const appId=p==='tts'?String(crypto.randomInt(10000000,99999999)):'';
+                const state=vault.save({provider:p,key,appId});
+                expect(state.configured[p]&&!JSON.stringify(state).includes(key));
+                const raw=fs.readFileSync(path.join(dir,p+'.bin'));
+                expect(!raw.includes(key)&&(!appId||!raw.includes(appId)));
+                const got=vault.read(p);
+                expect(got.key===key&&got.appId===appId);
+                expected[p]=digest(got)
+              };
+              if(phase==='save'){
+                expect(!Object.values(vault.state().configured).some(Boolean));
+                names.forEach(save)
+              }else if(phase==='cleared'){
+                const s=vault.state();
+                expect(!s.error&&!Object.values(s.configured).some(Boolean)&&!fs.readdirSync(dir).length)
+              }else{
+                for(const p of names)expect(digest(vault.read(p))===expected[p]);
+                if(phase==='restart')save('tts');
+                else{
+                  fs.writeFileSync(path.join(dir,'ark.bin'),Buffer.from('broken'));
+                  const status=vault.state();
+                  expect(status.error&&!status.configured.ark&&status.configured.tts);
+                  let refused=false;try{vault.read('ark')}catch{refused=true}expect(refused);
+                  save('ark');
+                  expect(!vault.clear('tts').configured.tts);
+                  expect(!Object.values(vault.clear('all').configured).some(Boolean))
+                }
+              }
+              fs.writeFileSync(marker,JSON.stringify(expected),{mode:0o600});
+              fs.writeFileSync(path.join(root,phase+'.ok'),'ok',{flag:'wx',mode:0o600});
+              app.exit(0)
+            }).catch(()=>app.exit(1))
+          }
+          function controller(){
+            const exe=process.argv[2];
+            expect(path.isAbsolute(exe)&&fs.statSync(exe).isFile());
+            const root=fs.mkdtempSync(path.join(fs.realpathSync(env.RUNNER_TEMP),'pk-vault-ci-'));
+            try{
+              const clean={};
+              for(const key of ['PATH','Path','SystemRoot','SYSTEMROOT','WINDIR','USERPROFILE','HOME','TMPDIR','TMP','TEMP',
+                'APPDATA','LOCALAPPDATA','LANG','CI','GITHUB_ACTIONS','RUNNER_TEMP','RUNNER_ENVIRONMENT','PIANKE_TEST_VAULT']){
+                if(env[key])clean[key]=env[key]
+              }
+              for(const phase of phases){
+                const result=require('node:child_process').spawnSync(exe,[__filename,'--user-data-dir='+path.join(root,'userData'),
+                  '--disable-background-networking','--disable-component-update'],{env:{...clean,PIANKE_VAULT_PHASE:phase,PIANKE_VAULT_RUN:path.basename(root)},
+                  timeout:40000,stdio:'ignore',windowsHide:true});
+                if(fs.existsSync(path.join(root,'pending'))||result.error?.code==='ETIMEDOUT'){
+                  console.log('PENDING isolated system vault: OS encryption unavailable or interactive authorization required.');
+                  process.exitCode=2;
+                  return
+                }
+                expect(result.status===0&&fs.existsSync(path.join(root,phase+'.ok')));
+                console.log('PASS isolated system vault · '+process.platform+' · '+phase)
+              }
+            }finally{fs.rmSync(root,{recursive:true,force:true,maxRetries:6,retryDelay:300})}
+          }
+          try{
+            if(!supported){
+              console.log('PENDING isolated system vault: requires an explicitly opted-in disposable GitHub-hosted macOS or Windows runner.');
+              if(inside)require('electron').app.exit(2);else process.exitCode=2
+            }else if(inside)child();
+            else controller()
+          }catch{
+            console.error('Isolated system vault verification failed. No credential or native exception will be printed.');
+            if(inside)require('electron').app.exit(1);else process.exitCode=1
+          }
+          ''',encoding="utf-8",newline="\n")
+              if checksum(entry) != "aa3d61da39695e271e33843a8f45ef68042639822e42843243b7417ebd5ca03b":
+                  raise SystemExit("Embedded fixture checksum mismatch.")
+              node = shutil.which("node")
+              if not node:
+                  raise SystemExit("PENDING: Node required to schedule the four desktop launches.")
+              with temporary_keychain(work):
+                  result = subprocess.run([node,str(entry),str(exe)],cwd=work,env=clean,stdin=subprocess.DEVNULL,timeout=180)
+              if result.returncode == 2:
+                  raise SystemExit("PENDING: native safeStorage not exercised. Do not mark this platform as passed.")
+              if result.returncode:
+                  raise SystemExit("Native credential regression failed.")
+              print("PASS packaged vault.cjs on Electron 45.8.2 · "+target+" · 4 isolated launches")
