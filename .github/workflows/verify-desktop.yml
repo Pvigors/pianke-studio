@@ -326,6 +326,13 @@ jobs:
             const temp=fs.realpathSync(env.RUNNER_TEMP),root=path.join(temp,run);
             expect(fs.lstatSync(root).isDirectory()&&fs.realpathSync(root)===root);
             const profile=path.join(root,'userData');
+            const status=where=>{
+              const local=path.join(profile,'Local State');
+              const info={where,localState:fs.existsSync(local),osCrypt:false};
+              try{info.osCrypt=!!JSON.parse(fs.readFileSync(local,'utf8'))?.os_crypt?.encrypted_key}catch{}
+              fs.writeFileSync(path.join(root,'checkpoint.json'),JSON.stringify(info),{mode:0o600})
+            };
+            status('init');
             app.setName('PiankeVaultFixture-'+run);
             for(const dir of ['appData','userData','sessionData','logs','crashDumps','temp']){
               const p=path.join(root,dir);
@@ -337,7 +344,7 @@ jobs:
             app.commandLine.appendSwitch('disable-component-update');
             app.whenReady().then(()=>{
               expect(fs.realpathSync(app.getPath('userData'))===profile&&process.versions.electron==='45.8.2');
-              const {createVault}=require('../src/app/vault.cjs');
+              status('ready');const {createVault}=require('../src/app/vault.cjs');
               const vault=createVault(app,safeStorage),dir=path.join(profile,'credentials-v1');
               if(!vault.state().available){
                 fs.writeFileSync(path.join(root,'pending'),'system encryption unavailable',{flag:'wx',mode:0o600});
@@ -349,11 +356,11 @@ jobs:
               const save=p=>{
                 const key=crypto.randomBytes(40).toString('hex');
                 const appId=p==='tts'?String(crypto.randomInt(10000000,99999999)):'';
-                const state=vault.save({provider:p,key,appId});
+                status('write-'+p);const state=vault.save({provider:p,key,appId});
                 expect(state.configured[p]&&!JSON.stringify(state).includes(key));
                 const raw=fs.readFileSync(path.join(dir,p+'.bin'));
                 expect(!raw.includes(key)&&(!appId||!raw.includes(appId)));
-                const got=vault.read(p);
+                status('read-after-save-'+p);const got=vault.read(p);
                 expect(got.key===key&&got.appId===appId);
                 expected[p]=digest(got)
               };
@@ -364,7 +371,12 @@ jobs:
                 const s=vault.state();
                 expect(!s.error&&!Object.values(s.configured).some(Boolean)&&!fs.readdirSync(dir).length)
               }else{
-                for(const p of names)expect(digest(vault.read(p))===expected[p]);
+                for(const p of names){
+                  status('reopen-'+p);
+                  const saved=vault.read(p);
+                  status('verify-'+p);
+                  expect(digest(saved)===expected[p])
+                }
                 if(phase==='restart')save('tts');
                 else{
                   fs.writeFileSync(path.join(dir,'ark.bin'),Buffer.from('broken'));
@@ -378,6 +390,7 @@ jobs:
               }
               fs.writeFileSync(marker,JSON.stringify(expected),{mode:0o600});
               fs.writeFileSync(path.join(root,phase+'.ok'),'ok',{flag:'wx',mode:0o600});
+              status('save-complete');
               app.exit(0)
             }).catch(()=>app.exit(1))
           }
@@ -400,6 +413,10 @@ jobs:
                   process.exitCode=2;
                   return
                 }
+                const marker=path.join(root,'checkpoint.json');
+                const info=fs.existsSync(marker)?JSON.parse(fs.readFileSync(marker,'utf8')):{where:'not-started'};
+                const local=path.join(root,'userData','Local State');
+                console.log('Observed phase='+phase+' exit='+result.status+' stage='+info.where+' state_on_ready='+!!info.localState+' os_crypt='+!!info.osCrypt+' state_after_exit='+fs.existsSync(local));
                 expect(result.status===0&&fs.existsSync(path.join(root,phase+'.ok')));
                 console.log('PASS isolated system vault · '+process.platform+' · '+phase)
               }
@@ -416,7 +433,7 @@ jobs:
             if(inside)require('electron').app.exit(1);else process.exitCode=1
           }
           ''',encoding="utf-8",newline="\n")
-              if checksum(entry) != "aa3d61da39695e271e33843a8f45ef68042639822e42843243b7417ebd5ca03b":
+              if checksum(entry) != "4efb1862f890b8f378394149af788a7bc53dd7a12e002e3fabfa444067b72ab2":
                   raise SystemExit("Embedded fixture checksum mismatch.")
               node = shutil.which("node")
               if not node:
